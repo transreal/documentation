@@ -102,6 +102,8 @@ Options: "MathFormat" -> False (True で LLM による数式自動フォーマ�
 ノートブックを Word (.docx) 形式でエクスポートする。内部で DocExportMarkdown を実行し Pandoc で .docx に変換する。Pandoc がインストールされている必要がある。出力先: `NotebookDirectory[]/<ノートブック名>_md/<ノートブック名>.docx`
 Options: "ReferenceDoc" -> None (テンプレート .docx ファイルのパス), "MathFormat" -> False (True で LLM による数式自動フォーマット)
 
+エクスポート 3 種 (Markdown / LaTeX / Word) 共通の LLM 呼び出し: 数式セルなどで Box 式が変換し切れずに残ったときはセル画像から LaTeX に変換し (`"MathFormat"` の値によらない)、`"MathFormat" -> True` では本文行の数式整形も行う。使うモデルは `ClaudeCode`$ClaudeModel` が文字列ならそのモデル、リスト形式などそれ以外なら既定の `claude-sonnet-5-5` (2026-11-06 に廃止済みの `claude-sonnet-4-20250514` から変更) で、`LLMSynthesize` の Anthropic サービスを明示して呼ぶ。LLM 呼び出しが失敗したときは元のテキストのまま出力する。
+
 ## 論文インポート（PDF → ノートブック逆変換）
 
 `documentation_paper2nb.wl` サブモジュール（documentation.wl 末尾で自動ロード）。順変換（LaTeX/Word/Markdown エクスポート）の逆向きで、論文 PDF を documentation 規約のノートブックへ変換する。第一部で見出し・段落（翻訳 + 原文保持、mode="translated"）・インライン数式（LaTeX → TraditionalForm）・別行立て数式（DisplayFormula、失敗時はページ画像切り出し）・図表（画像切り出し + キャプション）・参考文献を復元し、第二部で論文中の計算・アルゴリズムを Wolfram Language 定義（未評価の Input セル + 実行例）に再構成する。LLM 呼び出しは `ClaudeCode`ClaudeQueryBg`（同期・FE操作なし）を使用。非公開原稿はローカル LLM プロバイダを選ぶこと（生成ノートブックの CloudPublishable 宣言は既定では付与しない）。

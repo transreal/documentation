@@ -1091,16 +1091,16 @@ DocExpandIdea[nb_NotebookObject, cellIdx_Integer, opts:OptionsPattern[]] :=
     (* 非同期呼び出し直後にセル選択を復元: カーソルジャンプ防止 *)
     NBAccess`NBSelectCell[nb, cellIdx];
   ];
-(* 編集検出の比較 (2026-10-07): NBCellGetText は FrontEnd の InputText 形式 (名前付き文字は長い名前の形) を返すので、
-   書き込んだ文字列をそのまま保持する cleanText とは特殊文字を含むセルで一致しない。cleanText 側も
-   InputText 形式に正規化してから比べ、未編集のセルを編集済みと誤判定しないようにする。 *)
+(* 編集検出の比較: 両側を FrontEnd の InputText 形式 (名前付き文字は長い名前の形、× や ≥ は ASCII) に揃えてから比べる。
+   NBCellGetText は書式付きセルでも実文字を返すようになった (2026-11-05) が、それ以前にノートブックへ保存した
+   cleanText / translationSrc は InputText 形式のままなので、片側だけの正規化だと未編集のセルを編集済みと誤判定する。 *)
 iDocInputTextForm[s_String] :=
   Module[{r},
     r = Quiet[FrontEndExecute[FrontEnd`ExportPacket[Cell[s, "Text"], "InputText"]]];
     If[MatchQ[r, {_String, ___}] && StringTrim[First[r]] =!= "", StringTrim[First[r]], StringTrim[s]]];
 iDocTextDiffersQ[current_String, clean_String] :=
   current =!= clean && StringTrim[current] =!= StringTrim[clean] &&
-  StringTrim[current] =!= iDocInputTextForm[clean];
+  iDocInputTextForm[current] =!= iDocInputTextForm[clean];
 
 DocToggleView[nb_NotebookObject, cellIdx_Integer] :=
   Module[{currentText, mode, alternate, newMode, showTrans, transSrc,
@@ -1502,7 +1502,7 @@ DocTranslate[nb_NotebookObject, cellIdx_Integer, opts:OptionsPattern[]] :=
 
     (* 保存済み翻訳がありソースが一致 → 即表示（LLM不要） *)
     If[StringQ[storedTranslation] && StringTrim[storedTranslation] =!= "" &&
-       StringQ[storedSrc] && storedSrc === currentText,
+       StringQ[storedSrc] && !iDocTextDiffersQ[currentText, storedSrc],
       (* 普通セルなら翻訳付きモードを設定 *)
       If[!StringQ[mode] || mode === "translated",
         NBAccess`NBCellSetTaggingRule[nb, cellIdx, $iDocTagMode, "translated"]];
@@ -4004,7 +4004,12 @@ iDocCallLMStudioText[prompt_String] :=
    - prompt \:304c {Image, ...} \:30ea\:30b9\:30c8 (Vision) \:307e\:305f\:306f Anthropic \:30e2\:30c7\:30eb \:2192 \:5f93\:6765 LLMSynthesize
    - LMStudio \:5931\:6557\:6642\:306f LLMSynthesize \:306b\:30d5\:30a9\:30fc\:30eb\:30d0\:30c3\:30af\:3002
    defaultModel \:306f Anthropic \:30d1\:30b9\:6642\:306b\:4f7f\:7528\:3055\:308c\:308b\:30d5\:30a9\:30eb\:30d0\:30c3\:30af\:30e2\:30c7\:30eb\:540d\:3002 *)
-iDocCallLLM[prompt_, defaultModel_String:"claude-sonnet-4-20250514"] :=
+(* Anthropic パスの既定モデル (ClaudeCode`$ClaudeModel が文字列でないとき使う)。
+   旧 "claude-sonnet-4-20250514" は 2026-06-15 に廃止され not_found_error になるため
+   2026-11-06 に Sonnet 5.5 へ。モデル名はここ 1 か所だけに書く。 *)
+$iDocDefaultAnthropicModel = "claude-sonnet-5-5";
+
+iDocCallLLM[prompt_, defaultModel_String:$iDocDefaultAnthropicModel] :=
   Module[{useLMStudio, lmResult, anthModel, fallback},
     useLMStudio = iDocIsLMStudioModel[] && StringQ[prompt];
     If[useLMStudio,
@@ -4016,9 +4021,11 @@ iDocCallLLM[prompt_, defaultModel_String:"claude-sonnet-4-20250514"] :=
     (* Anthropic \:30d1\:30b9: $ClaudeModel \:304c\:6587\:5b57\:5217\:306a\:3089\:305d\:308c\:3092\:3001\:305d\:3046\:3067\:306a\:3051\:308c\:3070\:30c7\:30d5\:30a9\:30eb\:30c8\:3092\:4f7f\:3046 *)
     anthModel = If[StringQ[ClaudeCode`$ClaudeModel] && StringLength[ClaudeCode`$ClaudeModel] > 0,
       ClaudeCode`$ClaudeModel, defaultModel];
+    (* Service を明示する: モデル名だけだとカーネルの既定 LLM サービス次第で
+       Wolfram LLM Kit に回り、そちらは新しいモデル名を受け付けないことがある *)
     fallback = Quiet @ Check[
       LLMSynthesize[prompt,
-        LLMEvaluator -> <|"Model" -> anthModel|>],
+        LLMEvaluator -> <|"Model" -> <|"Service" -> "Anthropic", "Name" -> anthModel|>|>],
       $Failed];
     fallback
   ];
@@ -4391,8 +4398,8 @@ iDocConvertMathCellViaLLM[nb_NotebookObject, cellIdx_Integer,
 
     mathDelim = If[format === "latex",
       {"\\(", "\\)"}, {"$", "$"}];
-    model = If[StringQ[$ClaudeModel] && StringLength[$ClaudeModel] > 0,
-      $ClaudeModel, "claude-sonnet-4-20250514"];
+    model = If[StringQ[ClaudeCode`$ClaudeModel] && StringLength[ClaudeCode`$ClaudeModel] > 0,
+      ClaudeCode`$ClaudeModel, $iDocDefaultAnthropicModel];
 
     prompt = "You are a LaTeX expert. The image shows a rendered Mathematica cell containing text with mathematical formulas.\n" <>
       "The plain text of this cell is: \"" <> plainText <> "\"\n\n" <>
@@ -4444,8 +4451,8 @@ iDocDisplayMathToExport[nb_NotebookObject, cellIdx_Integer, format_String] :=
     If[cell === $Failed, Return[""]];
     img = Quiet[Check[Rasterize[cell, ImageResolution -> 144], $Failed]];
     If[!ImageQ[img], Return[""]];
-    model = If[StringQ[$ClaudeModel] && StringLength[$ClaudeModel] > 0,
-      $ClaudeModel, "claude-sonnet-4-20250514"];
+    model = If[StringQ[ClaudeCode`$ClaudeModel] && StringLength[ClaudeCode`$ClaudeModel] > 0,
+      ClaudeCode`$ClaudeModel, $iDocDefaultAnthropicModel];
     prompt = "The image shows a mathematical formula rendered in Mathematica.\n" <>
       "Convert it to LaTeX notation.\n" <>
       "Rules:\n" <>
@@ -5631,8 +5638,8 @@ iDocLaTeXifyMath[text_String, pdfContext_String:""] :=
         "\\\\chapter{*}"],
       Return[text]];
 
-    model = If[StringQ[$ClaudeModel] && StringLength[$ClaudeModel] > 0,
-      $ClaudeModel, "claude-sonnet-4-20250514"];
+    model = If[StringQ[ClaudeCode`$ClaudeModel] && StringLength[ClaudeCode`$ClaudeModel] > 0,
+      ClaudeCode`$ClaudeModel, $iDocDefaultAnthropicModel];
 
     (* === LaTeX コマンドをプレースホルダーで保護 ===
        \cite{...}, \ref{...}, \figurename~\ref{...}, \label{...} 等を

@@ -182,7 +182,7 @@ $ClaudeModel = $ClaudePrivateModel;
 | `$ClaudePrivateModel` | `{プロバイダ種別, モデル名, ベースURL}` の 3 要素リスト |
 | `$ClaudeModel` | `$ClaudePrivateModel` を代入するとローカルモデルに切り替わります |
 
-元の Claude API に戻すには `$ClaudeModel = "claude-sonnet-4-20250514"` のように文字列を設定してください。詳細は `user_manual.md` を参照してください。
+元の Claude API に戻すには `$ClaudeModel = "claude-sonnet-5-5"` のように文字列を設定してください。詳細は `user_manual.md` を参照してください。
 
 ### クイックスタート
 

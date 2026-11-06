@@ -96,7 +96,7 @@ Needs["Documentation`"]
 
 ```mathematica
 (* $ClaudeModel を文字列に設定すると Anthropic API に戻る *)
-$ClaudeModel = "claude-sonnet-4-20250514"
+$ClaudeModel = "claude-sonnet-5-5"
 (* または空文字列でデフォルトモデルを使用 *)
 $ClaudeModel = ""
 ```
@@ -1809,7 +1809,7 @@ $DocTranslationLanguage = "Japanese"
 
 使用する LLM モデルを指定します。このパッケージの LLM 呼び出しはすべて claudecode パッケージ経由で行われるため、`ClaudeCode`$ClaudeModel` の設定が適用されます。
 
-- **文字列を設定した場合**: Anthropic API を使用します（例: `"claude-sonnet-4-20250514"`）
+- **文字列を設定した場合**: Anthropic API を使用します（例: `"claude-sonnet-5-5"`）。文字列でない (リスト形式の) ときの Anthropic 既定は `claude-sonnet-5-5`
 - **リストを設定した場合**: ローカル LMStudio モデルを使用します（後述の `$ClaudePrivateModel` 参照）
 
 ---
