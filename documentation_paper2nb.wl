@@ -79,6 +79,8 @@ DocImportPaper::usage =
   "別行立て数式 (DisplayFormula, 失敗時はページ画像の切り出し)・図表 (ページ画像の切り出し + キャプション)・参考文献。\n" <>
   "第二部: 論文中の計算・アルゴリズム・数式を Wolfram Language の定義と実行例に再構成する。\n" <>
   "出力: 既定では PDF と同じフォルダに <名前>.nb を保存し、開いた NotebookObject を返す (ヘッドレスならパス)。\n" <>
+  "LLM の利用制限に達したとき・接続失敗が 2 ページ続いたとき・1 ページも解析できなかったときは、何も保存せず $Failed を返す。\n" <>
+  "中断までに解析できたページはカーネルのメモリに残り、同じ PDF を同じ指定でもう一度変換すると続きから再開する (ディスクには書かない)。\n" <>
   "Options:\n" <>
   "  \"TargetLanguage\" -> Automatic ($Language), \"Translate\" -> Automatic (原文が別の言語のときだけ) | True | False, \"Reconstruct\" -> True,\n" <>
   "  \"Pages\" -> All | {1,2,...} | Span, \"ImageResolution\" -> 150,\n" <>
@@ -213,6 +215,8 @@ DocImportPaper::nofile = "PDF ファイルが見つかりません: `1`";
 DocImportPaper::nopages = "PDF のページ数を取得できません: `1`";
 DocImportPaper::llm = "LLM 呼び出しに失敗しました: `1`";
 DocImportPaper::abort = "LLM サーバに接続できないため中断します (`1` ページ連続で接続失敗): `2`";
+DocImportPaper::limit = "LLM の利用制限に達したため中断します (ノートブックは保存しません)。制限が解けてから再実行してください: `1`";
+DocImportPaper::nopage = "解析できたページがありません (`1` ページすべて失敗)。ノートブックは保存しません。";
 DocImportPaper::json = "LLM 応答を JSON として読めませんでした (ページ `1`)。";
 DocImportPaper::syntax = "再構成コード「`1`」は構文修正後も SyntaxQ を通りません。そのまま挿入します。";
 
@@ -395,6 +399,23 @@ iDocPaperConnectionErrorQ[s_String] :=
     "接続できません", IgnoreCase -> True];
 iDocPaperConnectionErrorQ[_] := False;
 
+(* 利用制限 (サブスクリプションの時間枠など)。制限が解けるまで何度呼んでも同じ答えなので、1 回出たら
+   その場で中断する (2026-11-25: 183 ページ中 128 ページを空回りしたあと、欠けたノートブックが
+   保存・登録された事例。文言は "You've hit your 5-hour limit · resets 10:50pm" で、間に語が入る)。
+   HTTP 529 overloaded は一時的なサーバ過負荷で、その文言は「利用制限ではありません」/ "NOT a usage limit"
+   を含むので先に除く。原因を断定していない文言 (「可能性」/ "may have") も除く。 *)
+iDocPaperLimitErrorQ[s_String] :=
+  ! StringContainsQ[s, "overloaded" | "529" | "過負荷" | "可能性" | "may have", IgnoreCase -> True] &&
+  (StringContainsQ[s, "usage limit" | "利用制限", IgnoreCase -> True] ||
+   StringContainsQ[s, RegularExpression["(?i)hit your .{0,40}limit"]]);
+iDocPaperLimitErrorQ[_] := False;
+
+(* 中断したときにログへ出す理由 (利用制限か、接続失敗か) *)
+iDocPaperAbortNote[] :=
+  If[iDocPaperLimitErrorQ[$iDocPaperLastError],
+    "LLM の利用制限に達しました (ノートブックは保存しません): ",
+    "LLM サーバに接続できません: "] <> StringTake[$iDocPaperLastError, UpTo[300]];
+
 (* 返り値: 応答文字列。失敗は $Failed (メッセージ付き)。 *)
 iDocPaperQuery[items_List, cfg_Association] :=
   Module[{res = iDocPaperQueryRaw[items, cfg]},
@@ -433,6 +454,11 @@ iDocPaperQueryMaybeVision[prompt_String, img_, cfg_Association] :=
             "このモデル/サーバは画像入力を受け付けないため、以後はテキストのみで解析します (" <>
             StringTake[StringTrim[res], UpTo[400]] <> ")。"];
           res = $Failed,
+        iDocPaperErrorStringQ[res] && iDocPaperLimitErrorQ[res],
+          (* 利用制限はテキストのみで呼び直しても同じ: 再試行せず、呼び出し元に中断させる *)
+          $iDocPaperLastError = StringTrim[res];
+          Message[DocImportPaper::llm, StringTake[StringTrim[res], UpTo[300]]];
+          Return[$Failed, Module],
         !StringQ[res] || iDocPaperErrorStringQ[res],
           iDocPaperLog[cfg["Verbose"], "画像付き問い合わせに失敗 (" <>
             If[StringQ[res], StringTake[StringTrim[res], UpTo[240]], ToString[Head[res]]] <>
@@ -1594,9 +1620,39 @@ iDocPaperTranslateNote[cfg_Association] :=
     iL["翻訳なし (原文が ", "not translated (the source is in "] <>
       If[cfg["SourceLanguage"] =!= "", cfg["SourceLanguage"], cfg["TargetLanguage"]] <> ")"];
 
+(* ---- 中断した変換の続き (2026-11-25) ----
+   利用制限や接続失敗で中断したときは何も保存しないので、そこまでに解析できたページをこのカーネルの
+   メモリに残し、同じ PDF を同じ設定でもう一度変換するときに LLM を呼ばずに使う。ディスクには書かない
+   (本文と訳文を含むので、置き場所を増やさない)。ページ画像は重いので外し、使うときに PDF から作り直す。
+   変換が最後まで進んだら消す。パッケージを読み直したときも消す (解析のコードが変わっているかもしれない)。 *)
+$iDocPaperPageCache = <||>;
+
+iDocPaperCacheKey[pdf_String, cfg_Association] :=
+  Hash[{Quiet[FileHash[pdf, "SHA256"]],
+    Lookup[cfg, {"TargetLanguage", "Translate", "Directive", "Dictionary", "ImageResolution", "Vision"}]},
+    "SHA256", "HexString"];
+
+iDocPaperCachePut[key_String, p_Integer, r_List] :=
+  ($iDocPaperPageCache[key] = Append[Lookup[$iDocPaperPageCache, key, <||>],
+    p -> Map[If[AssociationQ[#], KeyDrop[#, "PageImage"], #] &, r]];);
+
+iDocPaperCacheCount[key_String] := Length[Lookup[$iDocPaperPageCache, key, <||>]];
+
+(* 残してあるページの解析結果 (ページ画像を付け直したもの)。無ければ Missing *)
+iDocPaperCacheGet[key_String, p_Integer, pdf_String, cfg_Association] :=
+  Module[{r = Lookup[Lookup[$iDocPaperPageCache, key, <||>], p, Missing["NotCached"]]},
+    If[! ListQ[r], Return[r]];
+    With[{img = iDocPaperPageImage[pdf, p, cfg["ImageResolution"]]},
+      Map[If[AssociationQ[#], Append[#, "PageImage" -> img], #] &, r]]];
+
+iDocPaperResumeNote[key_String] :=
+  With[{n = iDocPaperCacheCount[key]},
+    If[n > 0, iDocPaperLog[True, ToString[n] <>
+      " ページ分の解析結果をこのカーネルに残しました。同じ指定でもう一度実行すると続きから再開します。"]]];
+
 DocImportPaper[pdfIn_String, opts:OptionsPattern[]] :=
   Module[{pdf, cfg, nPages, pages, pageResults = {}, blocks, cells, comp = None, nbExpr, outPath,
-          nb, t0 = AbsoluteTime[], failedPages = {}, connFail = 0, aborted},
+          nb, t0 = AbsoluteTime[], failedPages = {}, connFail = 0, aborted, cacheKey},
     pdf = AbsoluteFileName[pdfIn];
     If[!StringQ[pdf] || !FileExistsQ[pdf], Message[DocImportPaper::nofile, pdfIn]; Return[$Failed]];
     nPages = Quiet[Import[pdf, "PageCount"]];
@@ -1614,14 +1670,26 @@ DocImportPaper[pdfIn_String, opts:OptionsPattern[]] :=
 
     (* --- 第一部: ページごとの構造解析 ---
        LLM サーバへの接続失敗 (URL 違い / サーバ停止) が 2 ページ続いたら、残りのページを
-       空回りさせず中断する (2026-09-12: 21 ページ全部が「接続失敗」で流れた事例)。 *)
+       空回りさせず中断する (2026-09-12: 21 ページ全部が「接続失敗」で流れた事例)。
+       利用制限は 1 回で中断する (2026-11-25)。中断したら何も保存しない: 欠けたノートブックが
+       保存されると、SourceVaultMakePaperNotebook が「作成済み」として登録してしまう。
+       解析できたページは $iDocPaperPageCache に残り、次の実行はそこから続ける。 *)
     $iDocPaperLastError = "";
+    cacheKey = iDocPaperCacheKey[pdf, cfg];
     aborted = Catch[
       Do[
-        Module[{r = iDocPaperAnalyzePageImpl[pdf, p, nPages, cfg]},
+        Module[{r = iDocPaperCacheGet[cacheKey, p, pdf, cfg]},
+          If[ListQ[r],
+            iDocPaperLog[cfg["Verbose"], "ページ " <> ToString[p] <> "/" <> ToString[nPages] <>
+              " は中断前の解析結果を使います。"],
+            r = iDocPaperAnalyzePageImpl[pdf, p, nPages, cfg];
+            If[ListQ[r], iDocPaperCachePut[cacheKey, p, r]]];
           If[ListQ[r],
             AppendTo[pageResults, r]; connFail = 0,
             AppendTo[failedPages, p];
+            If[iDocPaperLimitErrorQ[$iDocPaperLastError],
+              Message[DocImportPaper::limit, StringTake[$iDocPaperLastError, UpTo[300]]];
+              Throw[True, "DocPaperAbort"]];
             connFail = If[iDocPaperConnectionErrorQ[$iDocPaperLastError], connFail + 1, 0];
             If[connFail >= 2,
               Message[DocImportPaper::abort, connFail,
@@ -1630,10 +1698,17 @@ DocImportPaper[pdfIn_String, opts:OptionsPattern[]] :=
         {p, pages}];
       False, "DocPaperAbort"];
     If[TrueQ[aborted],
-      iDocPaperLog[True, "LLM サーバに接続できません: " <> StringTake[$iDocPaperLastError, UpTo[300]]];
+      $DocPaperLastAnalysis["FailedPages"] = failedPages;
+      iDocPaperLog[True, iDocPaperAbortNote[]];
+      iDocPaperResumeNote[cacheKey];
       Return[$Failed]];
     If[Length[failedPages] > 0,
       iDocPaperLog[True, "解析に失敗したページ: " <> ToString[failedPages]]];
+    (* 1 ページも解析できなかったら、Directive / Dictionary セルだけのノートブックを保存しない *)
+    If[Length[pages] > 0 && pageResults === {},
+      $DocPaperLastAnalysis["FailedPages"] = failedPages;
+      Message[DocImportPaper::nopage, Length[pages]];
+      Return[$Failed]];
     blocks = iDocPaperMergeAllPages[pageResults, cfg["TargetLanguage"]];
     $DocPaperLastAnalysis["Blocks"] = blocks;
     $DocPaperLastAnalysis["FailedPages"] = failedPages;
@@ -1648,9 +1723,17 @@ DocImportPaper[pdfIn_String, opts:OptionsPattern[]] :=
 
     (* --- 第二部: 計算の再構成 --- *)
     If[TrueQ[cfg["Reconstruct"]] && Length[blocks] > 0,
+      $iDocPaperLastError = "";
       comp = iDocPaperExtractComputationsImpl[iDocPaperBodyText[blocks], cfg];
       If[AssociationQ[comp],
         cells = Join[cells, iDocPaperComputationCells[comp, pdf, cfg["TargetLanguage"]]],
+        (* 利用制限なら第一部だけのノートブックを保存せず中断する。解析済みのページは残してあるので、
+           もう一度実行すれば LLM を呼ぶのは第二部だけで済む *)
+        If[iDocPaperLimitErrorQ[$iDocPaperLastError],
+          Message[DocImportPaper::limit, StringTake[$iDocPaperLastError, UpTo[300]]];
+          iDocPaperLog[True, iDocPaperAbortNote[]];
+          iDocPaperResumeNote[cacheKey];
+          Return[$Failed]];
         iDocPaperLog[True, "計算の再構成に失敗しました (第一部のみ出力します)。"]]];
 
     cells = Join[iDocPaperMetaCells[cfg], cells];
@@ -1669,7 +1752,10 @@ DocImportPaper[pdfIn_String, opts:OptionsPattern[]] :=
         "paperFailedPages" -> failedPages}}];
 
     outPath = iDocPaperOutputPath[pdf, cfg["OutputPath"]];
-    iDocPaperFinishNotebook[nbExpr, outPath, cfg, pdf, Length[cells], t0]];
+    With[{result = iDocPaperFinishNotebook[nbExpr, outPath, cfg, pdf, Length[cells], t0]},
+      (* 最後まで進んだので、続き用に残したページの解析結果を捨てる *)
+      KeyDropFrom[$iDocPaperPageCache, cacheKey];
+      result]];
 
 (* 生成したノートブック式を開く / 保存する / CloudPublishable を宣言する (DocImportPaper と DocImportWebPage の共通部)。
    返り値: 開いた NotebookObject、保存したパス、どちらも無ければノートブック式 *)
@@ -2299,14 +2385,15 @@ iDocWebTranslateBatch[items_List, cfg_Association] :=
   Module[{prompt = iDocWebTranslatePrompt[items, cfg], resp, map},
     resp = iDocPaperQuery[{prompt}, cfg];
     map = If[StringQ[resp], iDocWebParseTranslations[iDocPaperParseJSON[resp], items], $Failed];
-    If[(! AssociationQ[map] || Length[map] < Length[items] / 2) && ! iDocPaperConnectionErrorQ[$iDocPaperLastError],
+    If[(! AssociationQ[map] || Length[map] < Length[items] / 2) && ! iDocPaperConnectionErrorQ[$iDocPaperLastError] &&
+        ! iDocPaperLimitErrorQ[$iDocPaperLastError],
       iDocPaperLog[cfg["Verbose"], "翻訳の応答を読めません。JSON のみで再依頼します。"];
       resp = iDocPaperQuery[{prompt <> "\n\nYour previous answer was not valid JSON or missed items. Return the complete JSON object only."}, cfg];
       With[{m2 = If[StringQ[resp], iDocWebParseTranslations[iDocPaperParseJSON[resp], items], $Failed]},
         If[AssociationQ[m2] && (! AssociationQ[map] || Length[m2] > Length[map]), map = m2]]];
     If[AssociationQ[map], map, $Failed]];
 
-(* 返り値: {訳を入れたブロック列, 訳せなかった項目数}。接続失敗が 2 回続いたら $Failed *)
+(* 返り値: {訳を入れたブロック列, 訳せなかった項目数}。接続失敗が 2 回続いたら、または利用制限に達したら $Failed *)
 iDocWebTranslateBlocks[blocks_List, cfg_Association] :=
   Module[{items = {}, refs = {}, k = 0, add, batches, out = blocks, nFail = 0, connFail = 0, res, ids},
     add = Function[{item, i, field}, k++;
@@ -2334,6 +2421,9 @@ iDocWebTranslateBlocks[blocks_List, cfg_Association] :=
             With[{v = Lookup[res, r[[1]], Missing[]]}, If[MissingQ[v], nFail++, out[[r[[2]], r[[3]]]] = v]]],
           Select[refs, MemberQ[ids, #[[1]]] &]],
         nFail += Length[ids];
+        If[iDocPaperLimitErrorQ[$iDocPaperLastError],
+          Message[DocImportPaper::limit, StringTake[$iDocPaperLastError, UpTo[300]]];
+          Return[$Failed, Module]];
         connFail = If[iDocPaperConnectionErrorQ[$iDocPaperLastError], connFail + 1, 0];
         If[connFail >= 2,
           Message[DocImportPaper::abort, connFail, StringTake[$iDocPaperLastError, UpTo[300]]];
@@ -2523,7 +2613,7 @@ DocImportWebPage[fileIn_String, opts:OptionsPattern[]] :=
     If[TrueQ[cfg["Translate"]],
       tr = iDocWebTranslateBlocks[blocks, cfg];
       If[tr === $Failed,
-        iDocPaperLog[True, "LLM サーバに接続できません: " <> StringTake[$iDocPaperLastError, UpTo[300]]];
+        iDocPaperLog[True, iDocPaperAbortNote[]];
         Return[$Failed]];
       {blocks, nFail} = tr;
       $DocPaperLastAnalysis["FailedItems"] = nFail;
