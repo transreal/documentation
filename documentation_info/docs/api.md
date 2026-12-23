@@ -102,7 +102,7 @@ Options: "MathFormat" -> False (True で LLM による数式自動フォーマ�
 ノートブックを Word (.docx) 形式でエクスポートする。内部で DocExportMarkdown を実行し Pandoc で .docx に変換する。Pandoc がインストールされている必要がある。出力先: `NotebookDirectory[]/<ノートブック名>_md/<ノートブック名>.docx`
 Options: "ReferenceDoc" -> None (テンプレート .docx ファイルのパス), "MathFormat" -> False (True で LLM による数式自動フォーマット)
 
-エクスポート 3 種 (Markdown / LaTeX / Word) 共通の LLM 呼び出し: 数式セルなどで Box 式が変換し切れずに残ったときはセル画像から LaTeX に変換し (`"MathFormat"` の値によらない)、`"MathFormat" -> True` では本文行の数式整形も行う。使うモデルは `ClaudeCode`$ClaudeModel` が文字列ならそのモデル、リスト形式などそれ以外なら既定の `claude-sonnet-5-5` (2026-11-06 に廃止済みの `claude-sonnet-4-20250514` から変更) で、`LLMSynthesize` の Anthropic サービスを明示して呼ぶ。LLM 呼び出しが失敗したときは元のテキストのまま出力する。
+エクスポート 3 種 (Markdown / LaTeX / Word) 共通の LLM 呼び出し: 数式セルなどで Box 式が変換し切れずに残ったときはセル画像から LaTeX に変換し (`"MathFormat"` の値によらない)、`"MathFormat" -> True` では本文行の数式整形も行う。翻訳表示中のノートブックでは文献題名と図キャプションの翻訳も行う。使うモデルは claudecode パレットで選んだモデル (`ClaudeCode`$ClaudeModel`) で、PrivacyLevel が 0.5 を超えるセルは `ClaudeCode`$ClaudePrivateModel` だけに送る (未設定なら送らない)。画像を渡せないモデル (zai / kimi / Codex) にはセル画像の代わりにセルの Box 式を文字で渡す。失敗しても別のモデルへは切り替えず、元のテキストのまま出力し、失敗した件数と理由を完了時のステータス表示に出す。
 
 ## 論文インポート（PDF → ノートブック逆変換）
 

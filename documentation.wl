@@ -212,6 +212,16 @@ $iDocOneShotCounter = 0;
 
 SetAttributes[iDocOneShotAfter, HoldAll];
 
+(* 2026-12-16: 裏のタスクが、割り込んだ評価の FE への書き込みの途中 (外側が CallFrontEnd) に FE を呼ぶと、FE とカーネルが
+   待ち合って止まる (claudecode.wl の iClaudeFETalkingQ の注)。下の RunScheduledTask の経路の中身は状態行の消去・
+   処理の開始など FE に触るものなので、途中なら 0.5 秒後にやり直す。
+   注: 下の ValueQ は関数の定義 (DownValues) だけの記号には False を返すので、claudecode を読み込んでいても
+   実際にはいつも RunScheduledTask の経路を通っている (WL 15.0 で実測) *)
+SetAttributes[iDocWhenFEFree, HoldFirst];
+iDocWhenFEFree[body_] := If[IntersectingQ[Stack[], {MathLink`CallFrontEnd, MathLink`CallFrontEndHeld}],
+  SessionSubmit[ScheduledTask[iDocWhenFEFree[body], {0.5}]]; Null,
+  body];
+
 iDocOneShotAfter[body_, {delay_?NumericQ}] :=
   Module[{key, startTime, hasRegisterFn, registerFn, unregisterFn,
           heldBody},
@@ -225,7 +235,7 @@ iDocOneShotAfter[body_, {delay_?NumericQ}] :=
       (* フォールバック: 従来の iDocOneShotAfter
          (ClaudeCode\` 未ロード時のみ通る経路) *)
       Return[Quiet @ Check[
-        RunScheduledTask[ReleaseHold[heldBody], {delay}],
+        RunScheduledTask[iDocWhenFEFree[ReleaseHold[heldBody]], {delay}],
         $Failed]]];
     
     $iDocOneShotCounter += 1;
@@ -3923,12 +3933,6 @@ iDocPaletteModelLabel[] :=
         "opus", "Opus", "sonnet", "Sonnet", _, "Default"]
   ];
 
-(* $ClaudeModel \:304c LMStudio \:30ea\:30b9\:30c8\:5f62\:5f0f\:304b\:5224\:5b9a *)
-iDocIsLMStudioModel[] :=
-  ListQ[ClaudeCode`$ClaudeModel] && Length[ClaudeCode`$ClaudeModel] >= 2 &&
-    StringQ[ClaudeCode`$ClaudeModel[[1]]] &&
-    ToLowerCase[ClaudeCode`$ClaudeModel[[1]]] === "lmstudio";
-
 (* LMStudio \:7528 API \:30c8\:30fc\:30af\:30f3\:53d6\:5f97 (NBAccess \:7d4c\:7531) *)
 iDocLMStudioAPIKey[url_String:"http://localhost:1234"] :=
   Module[{baseURL, k},
@@ -3945,12 +3949,12 @@ iDocLMStudioAPIKey[url_String:"http://localhost:1234"] :=
   ];
 
 (* LMStudio /v1/chat/completions \:3092\:540c\:671f\:547c\:3073\:51fa\:3057 (\:30c6\:30ad\:30b9\:30c8\:306e\:307f\:3001Vision \:975e\:5bfe\:5fdc) *)
-iDocCallLMStudioText[prompt_String] :=
+iDocCallLMStudioText[prompt_String, spec_List] :=
   Module[{lmURL, lmModel, baseURL, apiKey, reqData, reqTmpFile, bodyBytes,
           resp, bytes, tmpFile, json, choices, msg, contentStr, strm, bodyStr},
-    lmModel = ClaudeCode`$ClaudeModel[[2]];
-    baseURL = If[Length[ClaudeCode`$ClaudeModel] >= 3,
-      ClaudeCode`$ClaudeModel[[3]], "http://127.0.0.1:1234"];
+    lmModel = spec[[2]];
+    baseURL = If[Length[spec] >= 3 && StringQ[spec[[3]]] && StringTrim[spec[[3]]] =!= "",
+      spec[[3]], "http://127.0.0.1:1234"];
     lmURL = If[StringEndsQ[baseURL, "/v1/chat/completions"],
       baseURL,
       If[StringEndsQ[baseURL, "/"],
@@ -3999,36 +4003,119 @@ iDocCallLMStudioText[prompt_String] :=
     contentStr
   ];
 
-(* \:5171\:901a LLM \:547c\:3073\:51fa\:3057\:30e9\:30c3\:30d1\:30fc\:3002
-   - prompt \:304c\:6587\:5b57\:5217 \:304b\:3064 $ClaudeModel \:304c LMStudio \:30ea\:30b9\:30c8 \:2192 LMStudio \:76f4\:53e9\:304d
-   - prompt \:304c {Image, ...} \:30ea\:30b9\:30c8 (Vision) \:307e\:305f\:306f Anthropic \:30e2\:30c7\:30eb \:2192 \:5f93\:6765 LLMSynthesize
-   - LMStudio \:5931\:6557\:6642\:306f LLMSynthesize \:306b\:30d5\:30a9\:30fc\:30eb\:30d0\:30c3\:30af\:3002
-   defaultModel \:306f Anthropic \:30d1\:30b9\:6642\:306b\:4f7f\:7528\:3055\:308c\:308b\:30d5\:30a9\:30eb\:30d0\:30c3\:30af\:30e2\:30c7\:30eb\:540d\:3002 *)
-(* Anthropic パスの既定モデル (ClaudeCode`$ClaudeModel が文字列でないとき使う)。
-   旧 "claude-sonnet-4-20250514" は 2026-06-15 に廃止され not_found_error になるため
-   2026-11-06 に Sonnet 5.5 へ。モデル名はここ 1 か所だけに書く。 *)
-$iDocDefaultAnthropicModel = "claude-sonnet-5-5";
+(* 書き出し (Markdown / LaTeX / Word) の共通 LLM 呼び出し。
+   2026-12-20 修正: 以前は $ClaudeModel が文字列のときしか反映されず、パレットが
+   {provider, model} を設定する現在は Anthropic API の Sonnet 固定になっていた。セルの
+   PrivacyLevel も見ていなかった。
+   - PL <= 0.5: パレットで選んだモデル ($ClaudeModel)
+   - PL > 0.5 : $ClaudePrivateModel (無ければ送らない)
+   別のモデルへ黙って切り替えることはしない。失敗したら $Failed を返し、呼び出し側は元の文を残す。
+   理由は $iDocLastLLMError、件数は $iDocLLMFailCount に残り、完了の表示に出る。 *)
+$iDocLastLLMError = "";
+$iDocLLMFailCount = 0;
+(* 画像を渡せる provider。それ以外 (zai / kimi / Codex) にはセルの式を文字で渡す *)
+$iDocImageProviders = {"claudecode", "anthropic", "openai", "lmstudio", "freetoken", "llamacpp"};
+$iDocLocalProviders = {"lmstudio", "freetoken", "llamacpp"};
+$iDocCodexProviders = {"chatgptcodex", "chatgpt-codex", "codex", "gptcodex"};
 
-iDocCallLLM[prompt_, defaultModel_String:$iDocDefaultAnthropicModel] :=
-  Module[{useLMStudio, lmResult, anthModel, fallback},
-    useLMStudio = iDocIsLMStudioModel[] && StringQ[prompt];
-    If[useLMStudio,
-      lmResult = Quiet @ Check[iDocCallLMStudioText[prompt], $Failed];
-      If[StringQ[lmResult] && StringLength[lmResult] > 0,
-        Return[lmResult]];
-      (* LMStudio \:5931\:6557\:6642\:306f Anthropic \:30d5\:30a9\:30fc\:30eb\:30d0\:30c3\:30af *)
-    ];
-    (* Anthropic \:30d1\:30b9: $ClaudeModel \:304c\:6587\:5b57\:5217\:306a\:3089\:305d\:308c\:3092\:3001\:305d\:3046\:3067\:306a\:3051\:308c\:3070\:30c7\:30d5\:30a9\:30eb\:30c8\:3092\:4f7f\:3046 *)
-    anthModel = If[StringQ[ClaudeCode`$ClaudeModel] && StringLength[ClaudeCode`$ClaudeModel] > 0,
-      ClaudeCode`$ClaudeModel, defaultModel];
-    (* Service を明示する: モデル名だけだとカーネルの既定 LLM サービス次第で
-       Wolfram LLM Kit に回り、そちらは新しいモデル名を受け付けないことがある *)
-    fallback = Quiet @ Check[
-      LLMSynthesize[prompt,
-        LLMEvaluator -> <|"Model" -> <|"Service" -> "Anthropic", "Name" -> anthModel|>|>],
-      $Failed];
-    fallback
+iDocSpecProvider[{p_String, ___}] := ToLowerCase[StringTrim[p]];
+iDocSpecProvider[_] := "claudecode";
+
+(* 送信先の決定。戻り値は {provider, model, ...} / Automatic ($ClaudeModel が文字列のとき)、
+   送ってはいけないときは "Error: ..." *)
+iDocRouteModel[pl_] :=
+  Module[{highQ = ! TrueQ[pl <= 0.5], priv = ClaudeCode`$ClaudePrivateModel, spec, acc},
+    If[highQ && ! (ListQ[priv] && Length[priv] >= 2),
+      Return[iL["Error: 秘密セルの処理には $ClaudePrivateModel が必要です。",
+        "Error: $ClaudePrivateModel is required for confidential cells."]]];
+    spec = ClaudeCode`ClaudeResolvedModelSpec[If[highQ, priv, Automatic]];
+    (* LAN 上のローカル LLM は接続先の距離で決まる上限と比べる (rule 107) *)
+    acc = ClaudeCode`ClaudeLocalLLMAccessCheck[spec, pl];
+    If[FailureQ[acc], Return["Error: " <> ToString[acc["Text"]]]];
+    If[! TrueQ[NBAccess`NBModelCanHandleAccessLevel[spec, pl]],
+      Return["Error: " <> iL["PrivacyLevel " <> ToString[pl] <> " のデータを " <>
+          iDocSpecProvider[spec] <> " へ送信できません。",
+        "cannot send PrivacyLevel " <> ToString[pl] <> " data to " <> iDocSpecProvider[spec] <> "."]]];
+    spec
   ];
+
+iDocLLMErrorQ[r_] := ! StringQ[r] || StringTrim[r] === "" ||
+  StringStartsQ[StringTrim[r], "Error:" | "Error (" | "[ERROR]"];
+
+iDocLLMFail[r_] := (
+  $iDocLLMFailCount++;
+  $iDocLastLLMError = Which[
+    StringQ[r] && StringTrim[r] =!= "", StringTrim[r],
+    MatchQ[r, _Failure], ToString[Quiet @ Check[r["Message"], r]],
+    True, "Error: no response"];
+  $Failed);
+
+(* 同期の問い合わせを、書き出しているノートブックからの呼び出しとして行う
+   (パレットのボタンの中では、課金 API の許可などがパレット自身の設定で判定されるため) *)
+SetAttributes[iDocAsNotebook, HoldRest];
+iDocAsNotebook[nb_, expr_] := ClaudeCode`Private`iClaudeWithCallNotebook[nb, expr];
+
+iDocQueryText[text_String, spec_, nb_, pl_] :=
+  Module[{prov = iDocSpecProvider[spec]},
+    Which[
+      prov === "lmstudio",
+        Replace[iDocCallLMStudioText[text, spec], Except[_String] ->
+          iL["Error: LM Studio から応答を取得できませんでした。", "Error: no response from LM Studio."]],
+      (* 同期の ClaudeQuerySync には Codex の経路が無いので、ClaudeEval と同じ runner を使う *)
+      MemberQ[$iDocCodexProviders, prov],
+        Module[{dec = ClaudeCode`Private`iDecodeProviderResult[
+            iDocAsNotebook[nb, ClaudeCode`Private`iRunChatgptCodexCLI[text,
+              Sequence @@ If[Head[nb] === NotebookObject, {"Notebook" -> nb}, {}]]]]},
+          If[AssociationQ[dec] && StringQ[Lookup[dec, "Response", None]],
+            dec["Response"],
+            "Error: " <> If[AssociationQ[dec], ToString[Lookup[dec, "Error", "Codex CLI"]], "Codex CLI"]]],
+      True,
+        iDocAsNotebook[nb, ClaudeCode`ClaudeQuerySync[text,
+          "Model" -> spec, "PrivacyLevel" -> pl,
+          "Fallback" -> TrueQ[ClaudeCode`GetPaletteFallback[]]]]]
+  ];
+
+(* prompt: 文字列、または {画像, 文字列}。cellText: 画像を渡せないモデルに代わりに渡すセルの式 *)
+iDocCallLLM[prompt : (_String | _List), nb_:None, pl_:0.0, cellText_String:""] :=
+  Module[{text, img, spec, prov, result},
+    {text, img} = If[StringQ[prompt], {prompt, None},
+      {SelectFirst[prompt, StringQ, ""], SelectFirst[prompt, ImageQ, None]}];
+    spec = iDocRouteModel[pl];
+    If[StringQ[spec], Return[iDocLLMFail[spec]]];
+    prov = iDocSpecProvider[spec];
+    result = If[! ImageQ[img],
+      iDocQueryText[text, spec, nb, pl],
+      If[MemberQ[$iDocImageProviders, prov],
+        iDocAsNotebook[nb, ClaudeCode`ClaudeQueryBg[{text, img}, "Model" -> spec,
+          "Fallback" -> TrueQ[ClaudeCode`GetPaletteFallback[]]]],
+        "Error: " <> prov <> iL[" には画像を渡せません。", " cannot take images."]]];
+    (* 画像を渡せない provider と、画像非対応のローカルモデル: 同じモデルに式を文字で渡す *)
+    If[ImageQ[img] && iDocLLMErrorQ[result] && 0 < StringLength[cellText] <= 20000 &&
+       (! MemberQ[$iDocImageProviders, prov] || MemberQ[$iDocLocalProviders, prov]),
+      result = iDocQueryText[text <>
+        "\nNOTE: The image cannot be attached for this model. Instead of the image, use this Mathematica box expression of the same cell:\n" <>
+        cellText, spec, nb, pl]];
+    If[iDocLLMErrorQ[result], iDocLLMFail[result], result]
+  ];
+
+(* セルの式 (画像の代わりに渡す文字列) *)
+iDocCellExprText[nb_NotebookObject, cellIdx_Integer] :=
+  Module[{expr = Quiet @ Check[NBAccess`NBCellRead[nb, cellIdx], $Failed]},
+    If[MatchQ[expr, Cell[_, ___]], ToString[First[expr], InputForm], ""]];
+
+(* 文献欄に使う文の PrivacyLevel: 文献の出どころのセル (Bibliography セルと資料を付けたセル) の最大 *)
+iDocBibPrivacyLevel[nb_NotebookObject] :=
+  Max[0.0, Table[
+    If[NBAccess`NBCellStyle[nb, i] === "Bibliography" || iDocGetRefSources[nb, i] =!= {},
+      NBAccess`NBCellPrivacyLevel[nb, i], 0.0],
+    {i, NBAccess`NBCellCount[nb]}]];
+
+(* 書き出し完了の表示に足す注記。LLM の失敗が無ければ "" *)
+iDocLLMFailNote[] :=
+  If[$iDocLLMFailCount > 0,
+    iL[" (LLM の変換 " <> ToString[$iDocLLMFailCount] <> " 件は失敗し、元のままです: ",
+       " (" <> ToString[$iDocLLMFailCount] <> " LLM conversions failed and were left as is: "] <>
+      StringTake[First[StringSplit[$iDocLastLLMError, "\n"], ""], UpTo[100]] <> ")", ""];
 
 (* ============================================================
    \:30a8\:30af\:30b9\:30dd\:30fc\:30c8: \:8a00\:8a9e\:691c\:51fa\:30fb\:7ffb\:8a33\:30d8\:30eb\:30d1\:30fc
@@ -4053,7 +4140,7 @@ iDocDetectExportLanguage[nb_NotebookObject] :=
   ];
 
 (* 文献タイトルを翻訳する（日本語→英語）。PDF コンテキストを参照して正確な英語タイトルを取得。 *)
-iDocTranslateBibTitle[entry_Association, targetLang_String] :=
+iDocTranslateBibTitle[entry_Association, targetLang_String, nb_:None, pl_:0.0] :=
   Module[{title, pdfText, prompt, result},
     title = Lookup[entry, "Title", ""];
     If[!iDocContainsJapanese[title], Return[entry]];
@@ -4078,9 +4165,7 @@ iDocTranslateBibTitle[entry_Association, targetLang_String] :=
       "Japanese title: " <> title <> "\n\n" <>
       "CRITICAL: Output ONLY the English title, nothing else.";
 
-    result = Quiet[Check[
-      iDocCallLLM[prompt],
-      $Failed]];
+    result = Quiet[iDocCallLLM[prompt, nb, pl]];
     If[StringQ[result] && StringLength[result] > 5 &&
        !iDocContainsJapanese[result],
       Join[entry, <|"Title" -> StringTrim[result]|>],
@@ -4088,7 +4173,7 @@ iDocTranslateBibTitle[entry_Association, targetLang_String] :=
   ];
 
 (* 図キャプションをターゲット言語に翻訳する *)
-iDocTranslateFigCaption[caption_String, targetLang_String] :=
+iDocTranslateFigCaption[caption_String, targetLang_String, nb_:None, pl_:0.0] :=
   Module[{prompt, result},
     If[StringLength[caption] < 2, Return[caption]];
     (* 翻訳不要: ターゲットと同じ言語 *)
@@ -4099,9 +4184,7 @@ iDocTranslateFigCaption[caption_String, targetLang_String] :=
     prompt = "Translate the following figure caption to " <> targetLang <> ".\n" <>
       "Output ONLY the translated caption, nothing else.\n\n" <>
       "Caption: " <> caption;
-    result = Quiet[Check[
-      iDocCallLLM[prompt],
-      $Failed]];
+    result = Quiet[iDocCallLLM[prompt, nb, pl]];
     If[StringQ[result] && StringLength[result] > 0,
       StringTrim[result], caption]
   ];
@@ -4390,7 +4473,7 @@ iDocCellHasInlineMath[cellExpr_] :=
    数式部分だけを LaTeX 表記に変換してもらう。 *)
 iDocConvertMathCellViaLLM[nb_NotebookObject, cellIdx_Integer,
     plainText_String, format_String] :=
-  Module[{cell, img, prompt, result, model, mathDelim},
+  Module[{cell, img, prompt, result, mathDelim},
     cell = NBAccess`NBResolveCell[nb, cellIdx];
     If[cell === $Failed, Return[plainText]];
     img = Quiet[Check[Rasterize[cell, ImageResolution -> 144], $Failed]];
@@ -4398,8 +4481,6 @@ iDocConvertMathCellViaLLM[nb_NotebookObject, cellIdx_Integer,
 
     mathDelim = If[format === "latex",
       {"\\(", "\\)"}, {"$", "$"}];
-    model = If[StringQ[ClaudeCode`$ClaudeModel] && StringLength[ClaudeCode`$ClaudeModel] > 0,
-      ClaudeCode`$ClaudeModel, $iDocDefaultAnthropicModel];
 
     prompt = "You are a LaTeX expert. The image shows a rendered Mathematica cell containing text with mathematical formulas.\n" <>
       "The plain text of this cell is: \"" <> plainText <> "\"\n\n" <>
@@ -4414,9 +4495,8 @@ iDocConvertMathCellViaLLM[nb_NotebookObject, cellIdx_Integer,
       "- Do NOT use markdown code fences\n" <>
       "- Output ONLY the converted text, starting from the first character\n";
 
-    result = Quiet[Check[
-      iDocCallLLM[{img, prompt}, model],
-      $Failed]];
+    result = Quiet[iDocCallLLM[{img, prompt}, nb,
+      NBAccess`NBCellPrivacyLevel[nb, cellIdx], iDocCellExprText[nb, cellIdx]]];
     If[StringQ[result] && StringLength[result] > 0 &&
        !StringStartsQ[result, "Error"] &&
        !StringStartsQ[result, "[ERROR]"],
@@ -4434,7 +4514,7 @@ iDocConvertMathCellViaLLM[nb_NotebookObject, cellIdx_Integer,
    ============================================================ *)
 
 iDocDisplayMathToExport[nb_NotebookObject, cellIdx_Integer, format_String] :=
-  Module[{cellExpr, content, tex, cell, img, prompt, result, model},
+  Module[{cellExpr, content, tex, cell, img, prompt, result},
     cellExpr = NBAccess`NBCellRead[nb, cellIdx];
     If[cellExpr === $Failed, Return[""]];
     (* まずプログラム的変換を試みる *)
@@ -4451,17 +4531,14 @@ iDocDisplayMathToExport[nb_NotebookObject, cellIdx_Integer, format_String] :=
     If[cell === $Failed, Return[""]];
     img = Quiet[Check[Rasterize[cell, ImageResolution -> 144], $Failed]];
     If[!ImageQ[img], Return[""]];
-    model = If[StringQ[ClaudeCode`$ClaudeModel] && StringLength[ClaudeCode`$ClaudeModel] > 0,
-      ClaudeCode`$ClaudeModel, $iDocDefaultAnthropicModel];
     prompt = "The image shows a mathematical formula rendered in Mathematica.\n" <>
       "Convert it to LaTeX notation.\n" <>
       "Rules:\n" <>
       "- Output ONLY the LaTeX math content (no delimiters, no \\[ \\], no $)\n" <>
       "- Use standard LaTeX: \\frac, ^{}, _{}, \\sum, \\int, etc.\n" <>
       "- Do NOT add any explanation or preamble\n";
-    result = Quiet[Check[
-      iDocCallLLM[{img, prompt}, model],
-      $Failed]];
+    result = Quiet[iDocCallLLM[{img, prompt}, nb,
+      NBAccess`NBCellPrivacyLevel[nb, cellIdx], iDocCellExprText[nb, cellIdx]]];
     If[StringQ[result] && StringLength[result] > 0 &&
        !StringStartsQ[result, "Error"],
       result = StringReplace[result,
@@ -4591,7 +4668,8 @@ iDocCellToExport[nb_NotebookObject, cellIdx_Integer, outDir_String,
       If[figCaption =!= "" && exportLang =!= "source",
         Module[{ct = NBAccess`NBCellGetTaggingRule[nb, cellIdx, $iDocTagFigCaptionTranslation]},
           figCaption = If[StringQ[ct] && StringTrim[ct] =!= "", ct,
-            iDocTranslateFigCaption[figCaption, exportLang]]]];
+            iDocTranslateFigCaption[figCaption, exportLang, nb,
+              NBAccess`NBCellPrivacyLevel[nb, cellIdx]]]]];
       figEntry = Lookup[figTable, figLabel, None];
       Module[{imgFile, figOut, textPart = ""},
         (* 翻訳モードで原語図を表示中なら、保存済みの翻訳版の図を書き出す *)
@@ -4666,6 +4744,7 @@ DocExportMarkdown[nb_NotebookObject, opts:OptionsPattern[]] :=
   Module[{outDir, nCells, lines = {}, imgCounter = 1,
           result, line, outFile, baseName, figTable, bibTable, bibLines,
           styleRemap, exportLang, mathFmt, mathCount = 0},
+    $iDocLLMFailCount = 0; $iDocLastLLMError = "";
     mathFmt = TrueQ[OptionValue["MathFormat"]];
     outDir = iDocEnsureExportDir[nb, "md"];
     If[outDir === $Failed,
@@ -4705,7 +4784,8 @@ DocExportMarkdown[nb_NotebookObject, opts:OptionsPattern[]] :=
            !StringStartsQ[line, "$$"] &&
            StringLength[line] > 20,
           line = iDocLaTeXifyMath[line,
-            iDocExtractCellPDFContext[nb, i]];
+            iDocExtractCellPDFContext[nb, i], nb,
+            NBAccess`NBCellPrivacyLevel[nb, i]];
           mathCount++];
         AppendTo[lines, line]],
     {i, nCells}];
@@ -4722,8 +4802,9 @@ DocExportMarkdown[nb_NotebookObject, opts:OptionsPattern[]] :=
         {key, Keys[bibFromRefs]}];
       (* 翻訳モードなら日本語タイトルを翻訳 *)
       If[exportLang =!= "source",
-        Do[mergedBib[key] = iDocTranslateBibTitle[mergedBib[key], exportLang],
-          {key, Keys[mergedBib]}]];
+        With[{bibPL = iDocBibPrivacyLevel[nb]},
+          Do[mergedBib[key] = iDocTranslateBibTitle[mergedBib[key], exportLang, nb, bibPL],
+            {key, Keys[mergedBib]}]]];
       If[Length[mergedBib] > 0,
         bibLines = {"## References\n"};
         Do[
@@ -4740,9 +4821,9 @@ DocExportMarkdown[nb_NotebookObject, opts:OptionsPattern[]] :=
 
     Quiet[CurrentValue[nb, WindowStatusArea] =
       iL["Markdown エクスポート完了: " <> outFile,
-         "Markdown export complete: " <> outFile]];
+         "Markdown export complete: " <> outFile] <> iDocLLMFailNote[]];
     iDocOneShotAfter[With[{pNb = nb},
-      Quiet[CurrentValue[pNb, WindowStatusArea] = ""]], {5}];
+      Quiet[CurrentValue[pNb, WindowStatusArea] = ""]], {If[$iDocLLMFailCount > 0, 15, 5]}];
 
     outFile
   ];
@@ -5627,8 +5708,8 @@ $iDocLaTeXifyPrompt =
 (* 同期 LLM 呼び出しで数式フォーマットする。
    アタッチされた PDF の内容を参照コンテキストとして使用。
    Opus モデルで高精度に変換する。 *)
-iDocLaTeXifyMath[text_String, pdfContext_String:""] :=
-  Module[{prompt, result, model, protected, placeholders = <||>, counter = 0,
+iDocLaTeXifyMath[text_String, pdfContext_String:"", nb_:None, pl_:0.0] :=
+  Module[{prompt, result, protected, placeholders = <||>, counter = 0,
           restored, matches},
     (* 短すぎるテキストやセクション見出しのみのセルはスキップ *)
     If[StringLength[text] < 30, Return[text]];
@@ -5638,8 +5719,6 @@ iDocLaTeXifyMath[text_String, pdfContext_String:""] :=
         "\\\\chapter{*}"],
       Return[text]];
 
-    model = If[StringQ[ClaudeCode`$ClaudeModel] && StringLength[ClaudeCode`$ClaudeModel] > 0,
-      ClaudeCode`$ClaudeModel, $iDocDefaultAnthropicModel];
 
     (* === LaTeX コマンドをプレースホルダーで保護 ===
        \cite{...}, \ref{...}, \figurename~\ref{...}, \label{...} 等を
@@ -5674,9 +5753,7 @@ iDocLaTeXifyMath[text_String, pdfContext_String:""] :=
         "\n=== End reference context ===\n\n", ""] <>
       protected;
 
-    result = Quiet[Check[
-      iDocCallLLM[prompt, model],
-      $Failed]];
+    result = Quiet[iDocCallLLM[prompt, nb, pl]];
     If[StringQ[result] && StringLength[result] > 0 &&
        !StringStartsQ[result, "Error"] &&
        !StringStartsQ[result, "[ERROR]"] &&
@@ -6271,7 +6348,8 @@ iDocEnrichBibChain[nb_, bibDB_, keys_, pos_, completionFn_, fb_] :=
                   updatedDB[key] = Join[updatedDB[key], parsed,
                     <|"Enriched" -> True|>]]];
               iDocEnrichBibChain[nb, updatedDB, keys, pos + 1, completionFn, fb]]],
-          nb, Fallback -> fb]]]
+          (* 資料の本文を送るので、資料を付けたセルの PL に従う (2026-12-20) *)
+          nb, PrivacyLevel -> iDocBibPrivacyLevel[nb], Fallback -> fb]]]
   ];
 
 (* Phase 2: 各セルに代表引用を1つ挿入 *)
@@ -6417,7 +6495,9 @@ iDocPlaceUncitedChain[nb_, bibDB_, uncitedKeys_, pos_, completionFn_, fb_,
                 ]];
               iDocPlaceUncitedChain[nb2, updatedDB, uks, p + 1, cfn, f,
                 paras, pIdxs]]],
-          nb, Fallback -> fb]]]
+          (* 全段落の冒頭を 1 つの問い合わせに載せるので、その中の最大の PL に従う (2026-12-20) *)
+          nb, PrivacyLevel -> Max[iDocBibPrivacyLevel[nb],
+            NBAccess`NBCellPrivacyLevel[nb, #] & /@ paraIdxs], Fallback -> fb]]]
   ];
 
 (* Phase 5: Bibliography セル生成/更新 *)
@@ -6542,6 +6622,7 @@ DocExportLaTeX[nb_NotebookObject, opts:OptionsPattern[]] :=
           result, line, outFile, baseName, header, footer,
           figTable, bibTable, bibLines, styleRemap, mathFmt, mathCount = 0,
           exportLang},
+    $iDocLLMFailCount = 0; $iDocLastLLMError = "";
     mathFmt = TrueQ[OptionValue["MathFormat"]];
     outDir = iDocEnsureExportDir[nb, "LaTeX"];
     If[outDir === $Failed,
@@ -6582,7 +6663,8 @@ DocExportLaTeX[nb_NotebookObject, opts:OptionsPattern[]] :=
            !StringStartsQ[line, "\\["] &&
            StringLength[line] > 20,
           line = iDocLaTeXifyMath[line,
-            iDocExtractCellPDFContext[nb, i]];
+            iDocExtractCellPDFContext[nb, i], nb,
+            NBAccess`NBCellPrivacyLevel[nb, i]];
           mathCount++];
         (* 決定的サニタイズ: Unicode 数式記号の変換・特殊文字のエスケープ・
            キーの正規化 (LLM 変換の有無によらず常に適用) *)
@@ -6602,8 +6684,9 @@ DocExportLaTeX[nb_NotebookObject, opts:OptionsPattern[]] :=
         {key, Keys[bibFromRefs]}];
       (* 翻訳モードなら日本語タイトルを翻訳 *)
       If[exportLang =!= "source",
-        Do[mergedBib[key] = iDocTranslateBibTitle[mergedBib[key], exportLang],
-          {key, Keys[mergedBib]}]];
+        With[{bibPL = iDocBibPrivacyLevel[nb]},
+          Do[mergedBib[key] = iDocTranslateBibTitle[mergedBib[key], exportLang, nb, bibPL],
+            {key, Keys[mergedBib]}]]];
       If[Length[mergedBib] > 0,
         bibLines = {"\\begin{thebibliography}{99}"};
         Do[
@@ -6661,9 +6744,9 @@ DocExportLaTeX[nb_NotebookObject, opts:OptionsPattern[]] :=
 
     Quiet[CurrentValue[nb, WindowStatusArea] =
       iL["LaTeX エクスポート完了: " <> outFile,
-         "LaTeX export complete: " <> outFile]];
+         "LaTeX export complete: " <> outFile] <> iDocLLMFailNote[]];
     iDocOneShotAfter[With[{pNb = nb},
-      Quiet[CurrentValue[pNb, WindowStatusArea] = ""]], {5}];
+      Quiet[CurrentValue[pNb, WindowStatusArea] = ""]], {If[$iDocLLMFailCount > 0, 15, 5]}];
 
     outFile
   ];
@@ -6718,9 +6801,9 @@ DocExportWord[nb_NotebookObject, opts:OptionsPattern[]] :=
     If[result["ExitCode"] === 0 && FileExistsQ[docxFile],
       Quiet[CurrentValue[nb, WindowStatusArea] =
         iL["Word エクスポート完了: " <> docxFile,
-           "Word export complete: " <> docxFile]];
+           "Word export complete: " <> docxFile] <> iDocLLMFailNote[]];
       iDocOneShotAfter[With[{pNb = nb},
-        Quiet[CurrentValue[pNb, WindowStatusArea] = ""]], {5}];
+        Quiet[CurrentValue[pNb, WindowStatusArea] = ""]], {If[$iDocLLMFailCount > 0, 15, 5]}];
       docxFile,
       (* エラー *)
       MessageDialog[iL[
@@ -7615,6 +7698,17 @@ iDocAnthropicLLM[promptText_String, img_:None] :=
     text
   ];
 
+(* 機密セルの図は外部へ送らない。清書・修正・更新は、パレットのモデルに関係なく Anthropic / OpenAI へ
+   画像を直接送るため、送信の前 (ラスタライズより前) にここで止める。True なら送ってはいけない。
+   数値でない PrivacyLevel も止める側に倒す。2026-12-20 追加: 以前はセルの PL を見ていなかった。 *)
+iDocFigConfidentialQ[nb_NotebookObject, cellIdx_Integer] :=
+  Module[{pl = NBAccess`NBCellPrivacyLevel[nb, cellIdx]},
+    If[TrueQ[pl <= 0.5], Return[False, Module]];
+    iDocFigStatus[nb, iL[
+      "機密セルの図なので、外部の AI (Anthropic / OpenAI) へは送信しません (PrivacyLevel " <> ToString[pl] <> ")。",
+      "This figure is in a confidential cell, so it is not sent to Anthropic / OpenAI (PrivacyLevel " <> ToString[pl] <> ")."], 10];
+    True];
+
 (* 1セルを清書する (同期: マルチモーダルは Anthropic API 直接呼び出し = 課金 API)。
    refine=True (修正ボタン経由) のときは、既に清書済みのセルでも、現在の表示内容
    (清書図+手書きの追記) をそのまま入力として再清書する。追記分を取り込んで整える用途。 *)
@@ -7623,6 +7717,7 @@ iDocCleanFigure[nb_NotebookObject, cellIdx_Integer, refine_:False] :=
           origContent, cleanContent, mode, busyMsg, doneMsg},
     NBAccess`NBInvalidateCellsCache[nb];
     If[iDocIsMetaCell[nb, cellIdx], Return[$Failed]];
+    If[iDocFigConfidentialQ[nb, cellIdx], Return[$Failed]];
     busyMsg = If[TrueQ[refine],
       iL["修正(再清書)中... (課金API)", "Refining figure... (Paid API)"],
       iL["清書中... (課金API)", "Cleaning up... (Paid API)"]];
@@ -8012,6 +8107,7 @@ iDocPolishFigure[nb_NotebookObject, cellIdx_Integer] :=
           hints, nVar, variants, chosen},
     NBAccess`NBInvalidateCellsCache[nb];
     If[iDocIsMetaCell[nb, cellIdx], Return[$Failed]];
+    If[iDocFigConfidentialQ[nb, cellIdx], Return[$Failed]];
     If[! TrueQ[ClaudeCode`GetPaletteFallback[]],
       iDocFigStatus[nb, iL[
         "更新(高品質化)には「課金API: 許可」が必要です。",

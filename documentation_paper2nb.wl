@@ -228,15 +228,30 @@ If[!AssociationQ[$DocPaperLastAnalysis], $DocPaperLastAnalysis = <||>];
    小道具
    ============================================================ *)
 
-(* 進捗: Print (評価ノートブック / メッセージ窓) + 手前のノートブックのステータスバー
+(* 進捗: Print (評価ノートブック / メッセージ窓) + 変換を始めたノートブックのステータスバー
    (パレットのボタンから呼ばれると Print が見えない場所へ行くため) *)
 iDocPaperLog[verbose_, msg_String] :=
   If[TrueQ[verbose],
     Print[Style["[DocImportPaper] ", Bold, GrayLevel[0.4]], msg];
     If[$FrontEnd =!= Null,
-      Quiet[With[{nb = InputNotebook[]},
+      Quiet[With[{nb = If[Head[$iDocPaperStatusNb] === NotebookObject, $iDocPaperStatusNb, InputNotebook[]]},
         If[Head[nb] === NotebookObject,
           CurrentValue[nb, WindowStatusArea] = "DocImportPaper: " <> msg]]]]];
+
+(* ステータスバーに書くノートブック (2026-12-21)。書くたびに InputNotebook[] を見ると、変換の途中で手前に出した
+   別の窓に出てしまうので、DocImportPaper / DocImportWebPage を始めたときに決めて Block で持ち回る。
+   評価しているノートブックが普通の窓ならそれ、パレットのボタンから呼ばれた (評価ノートブックがパレット) ならそのとき
+   手前にあるノートブック。入れ子の呼び出し (DocImportPaper → DocImportWebPage など) では外側で決めたものを使う *)
+If[! ValueQ[$iDocPaperStatusNb], $iDocPaperStatusNb = None];
+
+iDocPaperStatusNbFor[nb_NotebookObject] := nb;
+iDocPaperStatusNbFor[_] :=
+  If[$FrontEnd === Null, None,
+    Quiet @ Check[
+      With[{e = EvaluationNotebook[]},
+        If[Head[e] === NotebookObject && CurrentValue[e, WindowClickSelect] =!= False, e,
+          With[{i = InputNotebook[]}, If[Head[i] === NotebookObject, i, None]]]],
+      None]];
 
 iDocPaperTargetLanguage[opt_] :=
   Which[
@@ -1651,6 +1666,7 @@ iDocPaperResumeNote[key_String] :=
       " ページ分の解析結果をこのカーネルに残しました。同じ指定でもう一度実行すると続きから再開します。"]]];
 
 DocImportPaper[pdfIn_String, opts:OptionsPattern[]] :=
+  Block[{$iDocPaperStatusNb = iDocPaperStatusNbFor[$iDocPaperStatusNb]},
   Module[{pdf, cfg, nPages, pages, pageResults = {}, blocks, cells, comp = None, nbExpr, outPath,
           nb, t0 = AbsoluteTime[], failedPages = {}, connFail = 0, aborted, cacheKey},
     pdf = AbsoluteFileName[pdfIn];
@@ -1755,7 +1771,7 @@ DocImportPaper[pdfIn_String, opts:OptionsPattern[]] :=
     With[{result = iDocPaperFinishNotebook[nbExpr, outPath, cfg, pdf, Length[cells], t0]},
       (* 最後まで進んだので、続き用に残したページの解析結果を捨てる *)
       KeyDropFrom[$iDocPaperPageCache, cacheKey];
-      result]];
+      result]]];
 
 (* 生成したノートブック式を開く / 保存する / CloudPublishable を宣言する (DocImportPaper と DocImportWebPage の共通部)。
    返り値: 開いた NotebookObject、保存したパス、どちらも無ければノートブック式 *)
@@ -2590,6 +2606,7 @@ iDocWebBodyText[blocks_List] :=
       _, Nothing] &, blocks], "\n\n"];
 
 DocImportWebPage[fileIn_String, opts:OptionsPattern[]] :=
+  Block[{$iDocPaperStatusNb = iDocPaperStatusNbFor[$iDocPaperStatusNb]},
   Module[{file, fmt, wget, cfg, doc, title, url, blocks, tr, nFail = 0, cells, comp, nbExpr, outPath, t0 = AbsoluteTime[]},
     file = AbsoluteFileName[fileIn];
     If[! StringQ[file] || ! FileExistsQ[file], Message[DocImportWebPage::nofile, fileIn]; Return[$Failed]];
@@ -2640,7 +2657,7 @@ DocImportWebPage[fileIn_String, opts:OptionsPattern[]] :=
         "paperSourceLanguage" -> cfg["SourceLanguage"],
         "paperTranslated" -> TrueQ[cfg["Translate"]]}}];
     outPath = iDocPaperOutputPath[file, cfg["OutputPath"]];
-    iDocPaperFinishNotebook[nbExpr, outPath, cfg, file, Length[cells], t0]];
+    iDocPaperFinishNotebook[nbExpr, outPath, cfg, file, Length[cells], t0]]];
 
 (* ============================================================
    パレット用アクション (documentation.wl のパレットから呼ばれる)

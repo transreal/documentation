@@ -229,6 +229,7 @@ $DocTranslationLanguage = "French"
 - 既定フォントは `ClaudeCode`$ClaudeStandardFont`（既定 "Yu Gothic UI"）が適用され、日本語ラベルも正しく表示されます
 - 生成図は表示幅に上限（既定 760px、`$iDocFigureMaxWidth`）が掛かります
 - **清書表示中のセルに再度「清書（図）」は押せません。** 再生成は **修正**（手書き追記の取り込み）または **↔ 切替** で元に戻してから行ってください
+- **機密セル（PrivacyLevel が 0.5 を超えるセル）の図は送信しません。** 清書・修正・更新は、パレットで選んだモデルに関係なく Anthropic または OpenAI へ画像を送るため、機密セルでは実行せず、理由をステータス欄に表示します
 
 **×清書** は、清書・生成した図を破棄して、元の手書き図／テキストに戻します。
 
@@ -1809,8 +1810,9 @@ $DocTranslationLanguage = "Japanese"
 
 使用する LLM モデルを指定します。このパッケージの LLM 呼び出しはすべて claudecode パッケージ経由で行われるため、`ClaudeCode`$ClaudeModel` の設定が適用されます。
 
-- **文字列を設定した場合**: Anthropic API を使用します（例: `"claude-sonnet-5-5"`）。文字列でない (リスト形式の) ときの Anthropic 既定は `claude-sonnet-5-5`
-- **リストを設定した場合**: ローカル LMStudio モデルを使用します（後述の `$ClaudePrivateModel` 参照）
+- **パレットで選んだ場合**: `{プロバイダ種別, モデル名}` のリストが設定され、編集・翻訳・エクスポート (Markdown / LaTeX / Word) はそのモデルを使います（図の清書・修正・更新だけは Anthropic / OpenAI の API を使い、機密セルの図は送りません）
+- **文字列を設定した場合**: Claude Code のモデル名として扱います（例: `"claude-sonnet-5-5"`）
+- **機密セル**（PrivacyLevel が 0.5 を超えるセル）: 編集・翻訳・エクスポートでは、ここで選んだモデルには送らず、後述の `$ClaudePrivateModel` を使います。未設定なら送信せず、エラーを表示するか元の文のままにします
 
 ---
 
